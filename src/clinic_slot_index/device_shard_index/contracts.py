@@ -65,6 +65,18 @@ class ShardBuildSummary:
     tombstone_slots: int
     total_postings: int
     signatures: tuple[ShardSignature, ...]
+    rebuilt_shard_keys: tuple[str, ...] = ()
+    inherited_shard_keys: tuple[str, ...] = ()
+
+    @property
+    def rebuilt_shard_count(self) -> int:
+        """Number of physical shards that were actually rebuilt from slot records."""
+        return len(self.rebuilt_shard_keys)
+
+    @property
+    def inherited_shard_count(self) -> int:
+        """Number of unchanged shards inherited verbatim from the base generation."""
+        return len(self.inherited_shard_keys)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +88,10 @@ class ShardBuildSummary:
             "tombstone_slots": self.tombstone_slots,
             "total_postings": self.total_postings,
             "signatures": [sig.to_dict() for sig in self.signatures],
+            "rebuilt_shards": list(self.rebuilt_shard_keys),
+            "inherited_shards": list(self.inherited_shard_keys),
+            "rebuilt_shard_count": self.rebuilt_shard_count,
+            "inherited_shard_count": self.inherited_shard_count,
         }
 
 

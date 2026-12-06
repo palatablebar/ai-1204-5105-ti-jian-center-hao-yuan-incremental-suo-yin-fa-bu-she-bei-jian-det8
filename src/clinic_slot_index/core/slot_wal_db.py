@@ -68,6 +68,9 @@ class ClinicShardConfig:
     default_cutoff_date: str
     default_cutoff_minute: int
     default_db_path: str
+    generation_retention_count: int = 1
+    generation_retention_days: int | None = None
+    protect_voucher_generations: bool = False
 
     def resolve_time_band(self, start_min: int) -> str:
         """Map slot start minute-of-day into a configured shard time band."""
@@ -97,6 +100,15 @@ def load_shard_config(config_path: str | Path | None = None) -> ClinicShardConfi
     weights = {str(k): float(v) for k, v in raw["ranking_weights"].items()}
     bm25 = raw["bm25"]
     reaper = raw["reaper"]
+    gc_cfg = raw.get("generation_retention", {}) or {}
+    retention_count = int(
+        gc_cfg.get(
+            "retain_newest_retired_generations",
+            reaper.get("retain_tombstone_generations", 1),
+        )
+    )
+    retention_days_raw = gc_cfg.get("retention_days")
+    retention_days = int(retention_days_raw) if retention_days_raw is not None else None
     return ClinicShardConfig(
         service_name=str(raw["service_name"]),
         schema_version=str(raw["schema_version"]),
@@ -112,6 +124,9 @@ def load_shard_config(config_path: str | Path | None = None) -> ClinicShardConfi
         default_cutoff_date=str(reaper["default_cutoff_date"]),
         default_cutoff_minute=int(reaper["default_cutoff_minute"]),
         default_db_path=str(raw["default_db_path"]),
+        generation_retention_count=retention_count,
+        generation_retention_days=retention_days,
+        protect_voucher_generations=bool(gc_cfg.get("protect_voucher_generations", False)),
     )
 
 

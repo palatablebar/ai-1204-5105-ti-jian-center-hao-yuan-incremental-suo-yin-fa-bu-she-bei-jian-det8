@@ -41,6 +41,20 @@ PYTHONPATH=src python3 -m clinic_slot_index.cli --db /tmp/clinic_slots.db reap -
 PYTHONPATH=src python3 -m clinic_slot_index.cli --db /tmp/clinic_slots.db audit --export /tmp/clinic_snapshot.json
 ```
 
+### 院区级增量分片发布与世代回收
+
+- **增量分片（`publish` 默认开启）**：CLI/HTTP 发布先把校验后的增量合并到当前活跃世代基线，再按 `院区:模态:时段带` 比对分片内容。只有增量触及（或内容确实漂移）的分片会调用 BM25 构建器重编；未变动院区分片的 `slot_records` / `shard_postings` / `shard_signatures` 从父世代逐行继承（`shard_digest` 保持一致），不再复制全院数据、不全量重编。发布返回的 `shard_build.rebuilt_shards` 与 `shard_build.inherited_shards` 给出核对清单；需要旧的全量重编语义时加 `--full-rebuild`。
+- **世代保留与回收（`gc-generations`，别名 `gc` / `cleanup-generations` / `reclaim-generations` / `purge-generations`）**：只回收超出保留窗口（`--retain-newest` 与 `--retention-days`，默认取 `configs/clinic_shard_cfg.json` 的 `generation_retention`）的 `STAGING` 孤儿、`SUPERSEDED` / `ROLLED_BACK` 废弃世代。活跃指针、活跃世代的完整 `parent_gen_id` 祖先链（即回退锚点链）以及 `--pin` 指定世代永远受保护，因此回收后 `audit` 的血缘重放与现行世代守恒核验照常通过，回滚到锚点仍可用。`--dry-run` 只出计划不删除。
+- **现有清理入口联动**：`reap` 在过期压缩发布后默认追加一次安全世代回收（输出新增 `generation_reclaim` 字段），可用 `--skip-generation-gc` 关闭，`--gc-dry-run` / `--retain-newest` / `--retention-days` / `--pin` 控制回收策略。
+- **黑盒验收脚本**：`python3 scripts/acceptance_check.py` 会用子进程驱动上述现有 CLI 入口，覆盖单院区增量摘要值、跨世代签名一致性、坏版本回退、陈旧 CAS 孤儿、GC 保护集合与删除计数、回收后审计/检索/`reap` 全链路（43 项断言）。
+
+```bash
+# 世代回收示例
+PYTHONPATH=src python3 -m clinic_slot_index.cli --db /tmp/clinic_slots.db gc-generations --dry-run --retain-newest 1
+PYTHONPATH=src python3 -m clinic_slot_index.cli --db /tmp/clinic_slots.db gc-generations --retain-newest 0
+PYTHONPATH=src python3 -m clinic_slot_index.cli --db /tmp/clinic_slots.db list-generations
+```
+
 ### 启动 HTTP 诊断服务
 
 ```bash
@@ -52,12 +66,14 @@ PYTHONPATH=src python3 -m clinic_slot_index.server --host 127.0.0.1 --port 8000 
 - `GET /healthz`：健康检查与 SQLite WAL 状态
 - `GET /routes`：路由清单
 - `GET /api/generation/active`：当前活跃世代指针、分片签名与缓存统计
+- `GET /api/generations`：全部世代元数据、状态与父世代血缘
 - `GET /api/audit/ledger`：执行守恒对账与幽灵号源检查
 - `POST /api/feed/validate`：预检增量号源流（不落盘）
-- `POST /api/index/publish`：校验并 CAS 发布新世代
+- `POST /api/index/publish`：校验并 CAS 发布新世代（默认院区级增量分片继承，响应含 `shard_build.rebuilt_shards/inherited_shards`）
 - `POST /api/query/slots`：单条或批量号源检索
 - `POST /api/outage/revoke`：设备故障撤号或世代回滚
 - `POST /api/reaper/compact`：过期时段摘除与分片压缩
+- `POST /api/generations/reclaim`（别名 `/api/generations/gc`、`/api/reaper/generations`）：锚点安全的保留期世代回收，支持 `dry_run` / `retain_newest` / `retention_days` / `protected_generation_ids`
 
 ### Docker Compose
 

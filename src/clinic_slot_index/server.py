@@ -11,13 +11,14 @@ from pathlib import Path
 from typing import Any, Sequence
 from urllib.parse import urlparse
 
-from clinic_slot_index.cli import ClinicIndexRuntime, build_runtime
+from clinic_slot_index.cli import ClinicIndexRuntime, build_runtime, publish_delta_feed
 from clinic_slot_index.core.slot_wal_db import load_shard_config
 from clinic_slot_index.exam_query_planner.contracts import SlotQueryRequest
 from clinic_slot_index.outage_revoke_ctrl.contracts import OutageRevocationRequest
 from clinic_slot_index.slot_gen_switcher.contracts import (
     GenerationConflictError,
     GenerationNotFoundError,
+    GenerationReclaimRequest,
 )
 from clinic_slot_index.stale_slot_reaper.contracts import ReaperRequest
 
@@ -25,12 +26,15 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and WAL mode check"},
     {"method": "GET", "path": "/routes", "summary": "List available HTTP routes"},
     {"method": "GET", "path": "/api/generation/active", "summary": "Inspect active generation pointer"},
+    {"method": "GET", "path": "/api/generations", "summary": "List all generations and lineage status"},
     {"method": "GET", "path": "/api/audit/ledger", "summary": "Run conservation and ghost-slot audit"},
     {"method": "POST", "path": "/api/feed/validate", "summary": "Validate delta feed without publishing"},
-    {"method": "POST", "path": "/api/index/publish", "summary": "Validate and CAS-publish delta feed"},
+    {"method": "POST", "path": "/api/index/publish", "summary": "Validate and CAS-publish delta feed (incremental shards)"},
     {"method": "POST", "path": "/api/query/slots", "summary": "Query active bookable slots (single or batch)"},
     {"method": "POST", "path": "/api/outage/revoke", "summary": "Execute device outage revocation or rollback"},
     {"method": "POST", "path": "/api/reaper/compact", "summary": "Reap expired slots and compact shards"},
+    {"method": "POST", "path": "/api/generations/reclaim", "summary": "Reclaim retired generations past retention (anchor-safe)"},
+    {"method": "POST", "path": "/api/reaper/generations", "summary": "Reclaim retired generations via the cleanup subsystem"},
 )
 
 
@@ -108,6 +112,18 @@ class ClinicSlotRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            if path == "/api/generations":
+                ptr = rt.gen_switcher.get_active_pointer()
+                generations = rt.gen_switcher.list_generations()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "active_generation_id": ptr.generation_id,
+                        "pointer_epoch": ptr.pointer_epoch,
+                        "generations": [record.to_dict() for record in generations],
+                    },
+                )
+                return
             if path == "/api/audit/ledger":
                 report = rt.ledger_audit.run_audit()
                 self._send_json(HTTPStatus.OK, report.to_dict())
@@ -141,33 +157,13 @@ class ClinicSlotRequestHandler(BaseHTTPRequestHandler):
                 payload = rt.feed_parser.build_payload(body)
                 expected_gen = body.get("expected_active_gen")
                 actor = str(body.get("actor", "http-publisher"))
-                ptr = rt.gen_switcher.get_active_pointer()
-                baseline = rt.shard_index.load_generation_slots(
-                    ptr.generation_id,
-                    include_inactive=True,
-                )
-                existing_seq = {slot.slot_id: slot.event_seq for slot in baseline}
-                validation = rt.feed_parser.validate_batch(
+                result = publish_delta_feed(
+                    rt,
                     payload,
-                    baseline_slots=baseline,
-                    existing_seq_by_slot=existing_seq,
-                )
-                merged = rt.feed_parser.merge_into_baseline(baseline, validation)
-                gen_rec, receipt = rt.gen_switcher.publish_generation(
-                    slots=merged,
-                    source_batch_id=payload.feed_batch_id,
                     expected_active_gen=str(expected_gen) if expected_gen else None,
                     actor=actor,
-                    notes=f"HTTP publish {payload.feed_batch_id}",
                 )
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "validation": validation.to_dict(),
-                        "generation": gen_rec.to_dict(),
-                        "receipt": receipt.to_dict(),
-                    },
-                )
+                self._send_json(HTTPStatus.OK, result)
                 return
 
             if path == "/api/query/slots":
@@ -189,6 +185,15 @@ class ClinicSlotRequestHandler(BaseHTTPRequestHandler):
                 req = ReaperRequest.from_mapping(body)
                 res = rt.slot_reaper.reap_and_compact(req)
                 self._send_json(HTTPStatus.OK, res.to_dict())
+                return
+
+            if path in ("/api/generations/reclaim", "/api/generations/gc", "/api/reaper/generations"):
+                gc_req = GenerationReclaimRequest.from_mapping(body)
+                if path == "/api/reaper/generations":
+                    report = rt.slot_reaper.reclaim_generations(gc_req)
+                else:
+                    report = rt.gen_switcher.reclaim_generations(gc_req)
+                self._send_json(HTTPStatus.OK, {"generation_reclaim": report.to_dict()})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})

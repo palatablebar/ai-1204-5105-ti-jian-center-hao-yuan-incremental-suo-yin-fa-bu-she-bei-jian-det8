@@ -8,6 +8,10 @@ from clinic_slot_index.core.slot_wal_db import (
     load_shard_config,
 )
 from clinic_slot_index.device_shard_index.service import DeviceShardIndexService
+from clinic_slot_index.slot_gen_switcher.contracts import (
+    GenerationReclaimReport,
+    GenerationReclaimRequest,
+)
 from clinic_slot_index.slot_gen_switcher.service import SlotGenerationSwitcherService
 from clinic_slot_index.stale_slot_reaper.contracts import (
     CompactionPlan,
@@ -119,3 +123,50 @@ class StaleSlotReaperService:
             posting_count_before=posting_count_before,
             posting_count_after=sum(sig.posting_count for sig in sigs_after),
         )
+
+    def reclaim_generations(
+        self,
+        request: GenerationReclaimRequest | None = None,
+    ) -> GenerationReclaimReport:
+        """Reclaim retired generations past retention via the M3 state machine.
+
+        This is the cleanup-subsystem entry for generation GC; the safety
+        policy (active pointer + rollback ancestor chain + voucher anchors)
+        lives in ``SlotGenerationSwitcherService``.
+        """
+        return self.gen_switcher.reclaim_generations(request)
+
+    def dry_run_generation_reclaim(
+        self,
+        request: GenerationReclaimRequest | None = None,
+    ) -> GenerationReclaimReport:
+        """Preview generation reclamation without deleting anything."""
+        return self.gen_switcher.build_reclamation_report(request)
+
+    def reap_generations(
+        self,
+        request: GenerationReclaimRequest | None = None,
+    ) -> GenerationReclaimReport:
+        """Alias for :meth:`reclaim_generations`."""
+        return self.reclaim_generations(request)
+
+    def gc_generations(
+        self,
+        request: GenerationReclaimRequest | None = None,
+    ) -> GenerationReclaimReport:
+        """Alias for :meth:`reclaim_generations`."""
+        return self.reclaim_generations(request)
+
+    def gc_old_generations(
+        self,
+        request: GenerationReclaimRequest | None = None,
+    ) -> GenerationReclaimReport:
+        """Alias for :meth:`reclaim_generations`."""
+        return self.reclaim_generations(request)
+
+    def cleanup_generations(
+        self,
+        request: GenerationReclaimRequest | None = None,
+    ) -> GenerationReclaimReport:
+        """Alias for :meth:`reclaim_generations`."""
+        return self.reclaim_generations(request)

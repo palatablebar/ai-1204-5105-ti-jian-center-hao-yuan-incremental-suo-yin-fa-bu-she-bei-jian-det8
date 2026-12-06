@@ -100,3 +100,72 @@ class GenerationSwitchReceipt:
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
+
+
+@dataclasses.dataclass(frozen=True)
+class GenerationReclaimRequest:
+    """Parameters for retiring abandoned generations past the retention window.
+
+    Safety anchors (the active pointer, the full active ancestor chain, and
+    generations referenced by outage vouchers) are always protected regardless
+    of the retention window.
+    """
+
+    retain_newest: int = 1
+    retention_days: int | None = None
+    dry_run: bool = False
+    actor: str = "generation-gc"
+    protected_generation_ids: tuple[str, ...] = ()
+
+    @classmethod
+    def from_mapping(cls, raw: dict[str, Any]) -> "GenerationReclaimRequest":
+        """Build a reclaim request from a JSON/HTTP payload."""
+        protected = raw.get("protected_generation_ids", ()) or ()
+        retain_newest_raw = raw.get("retain_newest", raw.get("retention_count", 1))
+        retention_days_raw = raw.get("retention_days")
+        return cls(
+            retain_newest=int(retain_newest_raw if retain_newest_raw is not None else 1),
+            retention_days=int(retention_days_raw) if retention_days_raw is not None else None,
+            dry_run=bool(raw.get("dry_run", False)),
+            actor=str(raw.get("actor", "generation-gc")).strip() or "generation-gc",
+            protected_generation_ids=tuple(str(item) for item in protected),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class GenerationReclaimReport:
+    """Plan or execution summary for a generation retention reclamation pass."""
+
+    dry_run: bool
+    active_generation_id: str
+    scanned_generation_count: int
+    protected_generation_ids: tuple[str, ...]
+    retained_generation_ids: tuple[str, ...]
+    reclaimed_generation_ids: tuple[str, ...]
+    skipped_generation_ids: tuple[str, ...]
+    deleted_slot_records: int
+    deleted_shard_postings: int
+    deleted_shard_signatures: int
+    retain_newest: int
+    retention_days: int | None
+    actor: str
+    reclaimed_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "active_generation_id": self.active_generation_id,
+            "scanned_generation_count": self.scanned_generation_count,
+            "protected_generation_ids": list(self.protected_generation_ids),
+            "retained_generation_ids": list(self.retained_generation_ids),
+            "reclaimed_generation_ids": list(self.reclaimed_generation_ids),
+            "skipped_generation_ids": list(self.skipped_generation_ids),
+            "deleted_slot_records": self.deleted_slot_records,
+            "deleted_shard_postings": self.deleted_shard_postings,
+            "deleted_shard_signatures": self.deleted_shard_signatures,
+            "retain_newest": self.retain_newest,
+            "retention_days": self.retention_days,
+            "actor": self.actor,
+            "reclaimed_at": self.reclaimed_at,
+            "reclaimed_generation_count": len(self.reclaimed_generation_ids),
+        }

@@ -25,13 +25,27 @@ GEN_ID_RE = re.compile(r"^gen-(\d+)$")
 
 
 def allocate_next_generation_id(conn: sqlite3.Connection) -> str:
-    """Allocate the next monotonic generation identifier (gen-0001, gen-0002, ...)."""
-    rows = conn.execute("SELECT generation_id FROM index_generations").fetchall()
+    """Allocate the next monotonic generation identifier (gen-0001, gen-0002, ...).
+
+    The high-water mark is taken from both ``index_generations`` and the
+    append-only ``audit_events`` log so that physical reclamation of old
+    generations never causes a fresh generation to reuse a deleted id (which
+    could otherwise collide with historical audit/voucher references).
+    """
     highest = 0
-    for row in rows:
-        match = GEN_ID_RE.match(row["generation_id"])
-        if match:
-            highest = max(highest, int(match.group(1)))
+    scans = (
+        ("index_generations", "generation_id"),
+        ("audit_events", "generation_id"),
+    )
+    for table, column in scans:
+        try:
+            rows = conn.execute(f"SELECT {column} AS generation_id FROM {table}").fetchall()
+        except sqlite3.OperationalError:
+            continue
+        for row in rows:
+            match = GEN_ID_RE.match(row["generation_id"] or "")
+            if match:
+                highest = max(highest, int(match.group(1)))
     return f"gen-{highest + 1:04d}"
 
 

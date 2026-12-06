@@ -5,6 +5,19 @@ from __future__ import annotations
 import dataclasses
 from typing import Any
 
+from clinic_slot_index.slot_gen_switcher.contracts import (
+    GenerationReclaimReport,
+    GenerationReclaimRequest,
+)
+
+__all__ = [
+    "CompactionPlan",
+    "GenerationReclaimReport",
+    "GenerationReclaimRequest",
+    "ReaperRequest",
+    "ReaperResult",
+]
+
 
 @dataclasses.dataclass(frozen=True)
 class ReaperRequest:

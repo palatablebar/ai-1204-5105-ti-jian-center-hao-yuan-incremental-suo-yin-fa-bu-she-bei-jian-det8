@@ -28,5 +28,10 @@
     "default_cutoff_date": "2026-06-15",
     "default_cutoff_minute": 540
   },
+  "generation_retention": {
+    "retain_newest_retired_generations": 1,
+    "retention_days": null,
+    "protect_voucher_generations": false
+  },
   "default_db_path": "/tmp/clinic_slot_index.db"
 }

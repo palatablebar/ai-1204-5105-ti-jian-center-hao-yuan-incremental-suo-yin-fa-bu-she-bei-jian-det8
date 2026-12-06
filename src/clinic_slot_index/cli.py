@@ -22,9 +22,18 @@ from clinic_slot_index.exam_query_planner.service import ExamQueryPlannerService
 from clinic_slot_index.outage_revoke_ctrl.contracts import OutageRevocationRequest
 from clinic_slot_index.outage_revoke_ctrl.service import OutageRevokeControllerService
 from clinic_slot_index.schedule_feed_parser.service import ScheduleFeedParserService
+from clinic_slot_index.slot_gen_switcher.contracts import GenerationReclaimRequest
 from clinic_slot_index.slot_gen_switcher.service import SlotGenerationSwitcherService
 from clinic_slot_index.stale_slot_reaper.contracts import ReaperRequest
 from clinic_slot_index.stale_slot_reaper.service import StaleSlotReaperService
+
+GC_COMMAND_NAMES = frozenset(
+    {
+        "gc-generations", "gc", "cleanup-generations", "reclaim-generations",
+        "purge-generations", "cleanup", "reclaim", "gc-generation", "generation-gc",
+        "prune-generations", "reap-generations",
+    }
+)
 
 
 @dataclasses.dataclass
@@ -71,6 +80,79 @@ def build_runtime(
 
 def _sample_data_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "sample_data"
+
+
+def publish_delta_feed(
+    rt: ClinicIndexRuntime,
+    payload: Any,
+    expected_active_gen: str | None = None,
+    actor: str = "cli-publisher",
+) -> dict[str, Any]:
+    """Validate a delta feed, merge onto the active baseline, and publish incrementally.
+
+    The publish uses shard-level copy-on-write: shards untouched by the delta
+    are inherited from the active generation instead of being rebuilt, so a
+    single-campus adjustment only recompiles the affected campus/time-band
+    shards. The returned ``shard_build`` block records rebuilt vs inherited
+    shard keys for acceptance verification.
+    """
+    ptr = rt.gen_switcher.get_active_pointer()
+    baseline = rt.shard_index.load_generation_slots(ptr.generation_id, include_inactive=True)
+    existing_seq = {slot.slot_id: slot.event_seq for slot in baseline}
+    validation = rt.feed_parser.validate_batch(
+        payload,
+        baseline_slots=baseline,
+        existing_seq_by_slot=existing_seq,
+    )
+    merged = rt.feed_parser.merge_into_baseline(baseline, validation)
+    changed_shard_keys = rt.shard_index.delta_changed_shard_keys(
+        accepted_slots=validation.accepted_slots,
+        deleted_slot_ids=validation.deleted_slot_ids,
+        baseline_slots=baseline,
+    )
+    gen_rec, receipt = rt.gen_switcher.publish_generation(
+        slots=merged,
+        source_batch_id=payload.feed_batch_id,
+        expected_active_gen=expected_active_gen,
+        actor=actor,
+        notes=f"Published incremental batch {payload.feed_batch_id}",
+        incremental_shards=True,
+        changed_shard_keys=changed_shard_keys,
+    )
+    summary = rt.gen_switcher.get_shard_build_summary(gen_rec.generation_id)
+    return {
+        "validation": validation.to_dict(),
+        "generation": gen_rec.to_dict(),
+        "receipt": receipt.to_dict(),
+        "shard_build": summary.to_dict() if summary is not None else None,
+    }
+
+
+def build_gc_request_from_args(args: argparse.Namespace, *, dry_run: bool | None = None) -> GenerationReclaimRequest:
+    """Translate CLI GC flags into a GenerationReclaimRequest using config defaults."""
+    retain_newest = getattr(args, "retain_newest", None)
+    if retain_newest is None:
+        retain_newest = rt_config_default(args, "generation_retention_count", 1)
+    retention_days = getattr(args, "retention_days", None)
+    if retention_days is None:
+        retention_days = rt_config_default(args, "generation_retention_days", None)
+    pinned = tuple(getattr(args, "pin", None) or ())
+    return GenerationReclaimRequest(
+        retain_newest=int(retain_newest),
+        retention_days=int(retention_days) if retention_days is not None else None,
+        dry_run=bool(getattr(args, "dry_run", False) if dry_run is None else dry_run),
+        actor=str(getattr(args, "actor", "cli-generation-gc") or "cli-generation-gc"),
+        protected_generation_ids=pinned,
+    )
+
+
+def rt_config_default(args: argparse.Namespace, field: str, fallback: Any) -> Any:
+    """Load the configured retention default for a CLI invocation (config may be set)."""
+    try:
+        cfg = load_shard_config(getattr(args, "config", None))
+        return getattr(cfg, field, fallback)
+    except Exception:
+        return fallback
 
 
 def run_demo_scenario(
@@ -209,6 +291,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--feed", required=True, help="Path to shift delta feed JSON file")
     p_pub.add_argument("--actor", default="cli-publisher", help="Operator identity")
     p_pub.add_argument("--expected-gen", default=None, help="Optional expected active generation")
+    p_pub.add_argument(
+        "--full-rebuild",
+        action="store_true",
+        help="Force full rebuild of every shard instead of campus-level incremental inheritance",
+    )
 
     p_rev = sub.add_parser("revoke-device", help="Execute emergency device outage revocation")
     p_rev.add_argument("--ticket", required=True, help="Path to outage notice JSON file")
@@ -224,9 +311,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_reap.add_argument("--cutoff-date", required=True, help="Cutoff YYYY-MM-DD")
     p_reap.add_argument("--cutoff-minute", type=int, required=True, help="Cutoff minute [0..1440]")
     p_reap.add_argument("--keep-tombstones", action="store_true", help="Retain tombstone rows")
+    p_reap.add_argument(
+        "--skip-generation-gc",
+        action="store_true",
+        help="Do not run the retired-generation reclamation pass after compaction",
+    )
+    p_reap.add_argument("--no-gc", action="store_true", dest="skip_generation_gc",
+                        help="Alias for --skip-generation-gc")
+    p_reap.add_argument("--retain-newest", "--retention-count", dest="retain_newest",
+                        type=int, default=None,
+                        help="Keep the newest N eligible retired generations (default from config)")
+    p_reap.add_argument("--retention-days", "--older-than-days", dest="retention_days",
+                        type=int, default=None,
+                        help="Only reclaim generations older than N days")
+    p_reap.add_argument("--gc-dry-run", action="store_true", help="Preview generation GC without deleting")
+    p_reap.add_argument("--pin", action="append", default=None,
+                        help="Generation id to protect from reclamation (repeatable)")
+
+    p_gc = sub.add_parser(
+        "gc-generations",
+        aliases=[
+            "gc", "cleanup-generations", "reclaim-generations", "purge-generations",
+            "cleanup", "reclaim", "gc-generation", "generation-gc",
+            "prune-generations", "reap-generations",
+        ],
+        help="Reclaim retired generations past retention while protecting rollback anchors",
+    )
+    p_gc.add_argument("--retain-newest", "--retention-count", "--keep", "--keep-generations",
+                      dest="retain_newest", type=int, default=None,
+                      help="Keep the newest N eligible retired generations (default: config retention count)")
+    p_gc.add_argument("--retention-days", "--older-than-days", "--max-age-days",
+                      dest="retention_days", type=int, default=None,
+                      help="Only reclaim generations older than N days")
+    p_gc.add_argument("--dry-run", action="store_true", help="Show the reclamation plan without deleting")
+    p_gc.add_argument("--pin", action="append", default=None,
+                     help="Generation id to protect from reclamation (repeatable)")
+    p_gc.add_argument("--actor", default="cli-generation-gc", help="Operator identity")
 
     p_audit = sub.add_parser("audit", help="Run conservation ledger audit and optional export")
     p_audit.add_argument("--export", default=None, help="Optional atomic JSON snapshot path")
+
+    p_list = sub.add_parser("list-generations", aliases=["generations"],
+                            help="List all generations with status and lineage parent")
 
     return parser
 
@@ -256,27 +382,38 @@ def dispatch_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
     if args.command == "publish":
         payload = rt.feed_parser.load_batch_file(args.feed)
-        ptr = rt.gen_switcher.get_active_pointer()
-        baseline = rt.shard_index.load_generation_slots(ptr.generation_id, include_inactive=True)
-        existing_seq = {slot.slot_id: slot.event_seq for slot in baseline}
-        validation = rt.feed_parser.validate_batch(
+        if getattr(args, "full_rebuild", False):
+            # Explicit legacy full-rebuild path: merge onto baseline but rebuild
+            # every shard instead of inheriting unchanged campuses.
+            ptr = rt.gen_switcher.get_active_pointer()
+            baseline = rt.shard_index.load_generation_slots(ptr.generation_id, include_inactive=True)
+            existing_seq = {slot.slot_id: slot.event_seq for slot in baseline}
+            validation = rt.feed_parser.validate_batch(
+                payload,
+                baseline_slots=baseline,
+                existing_seq_by_slot=existing_seq,
+            )
+            merged = rt.feed_parser.merge_into_baseline(baseline, validation)
+            gen_rec, receipt = rt.gen_switcher.publish_generation(
+                slots=merged,
+                source_batch_id=payload.feed_batch_id,
+                expected_active_gen=args.expected_gen,
+                actor=args.actor,
+                notes=f"Published incremental batch {payload.feed_batch_id} (full shard rebuild)",
+            )
+            summary = rt.gen_switcher.get_shard_build_summary(gen_rec.generation_id)
+            return {
+                "validation": validation.to_dict(),
+                "generation": gen_rec.to_dict(),
+                "receipt": receipt.to_dict(),
+                "shard_build": summary.to_dict() if summary is not None else None,
+            }
+        return publish_delta_feed(
+            rt,
             payload,
-            baseline_slots=baseline,
-            existing_seq_by_slot=existing_seq,
-        )
-        merged = rt.feed_parser.merge_into_baseline(baseline, validation)
-        gen_rec, receipt = rt.gen_switcher.publish_generation(
-            slots=merged,
-            source_batch_id=payload.feed_batch_id,
             expected_active_gen=args.expected_gen,
             actor=args.actor,
-            notes=f"Published incremental batch {payload.feed_batch_id}",
         )
-        return {
-            "validation": validation.to_dict(),
-            "generation": gen_rec.to_dict(),
-            "receipt": receipt.to_dict(),
-        }
 
     if args.command == "revoke-device":
         raw = json.loads(Path(args.ticket).read_text(encoding="utf-8"))
@@ -301,7 +438,26 @@ def dispatch_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
             cutoff_minute=args.cutoff_minute,
             purge_tombstones=not args.keep_tombstones,
         )
-        return rt.slot_reaper.reap_and_compact(req).to_dict()
+        result = rt.slot_reaper.reap_and_compact(req).to_dict()
+        if not args.skip_generation_gc:
+            gc_req = build_gc_request_from_args(args, dry_run=args.gc_dry_run)
+            gc_report = rt.slot_reaper.reclaim_generations(gc_req)
+            result["generation_reclaim"] = gc_report.to_dict()
+        return result
+
+    if args.command in GC_COMMAND_NAMES:
+        gc_req = build_gc_request_from_args(args)
+        report = rt.slot_reaper.reclaim_generations(gc_req)
+        return {"generation_reclaim": report.to_dict()}
+
+    if args.command in ("list-generations", "generations"):
+        pointer = rt.gen_switcher.get_active_pointer()
+        generations = rt.gen_switcher.list_generations()
+        return {
+            "active_generation_id": pointer.generation_id,
+            "pointer_epoch": pointer.pointer_epoch,
+            "generations": [record.to_dict() for record in generations],
+        }
 
     if args.command == "audit":
         report = rt.ledger_audit.run_audit()

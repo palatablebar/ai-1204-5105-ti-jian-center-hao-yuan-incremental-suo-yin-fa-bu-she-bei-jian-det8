@@ -15,3 +15,7 @@ clinic-slot-index = "clinic_slot_index.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
