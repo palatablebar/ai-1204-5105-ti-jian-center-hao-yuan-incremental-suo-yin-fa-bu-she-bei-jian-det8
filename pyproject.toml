@@ -1,0 +1,17 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clinic-slot-index"
+version = "1.0.0"
+description = "Multi-campus clinic exam slot incremental shard indexing and device outage rollback engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+clinic-slot-index = "clinic_slot_index.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

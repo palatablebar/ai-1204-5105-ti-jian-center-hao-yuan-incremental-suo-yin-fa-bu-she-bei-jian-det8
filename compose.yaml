@@ -1,0 +1,21 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18305:8000"
+    environment:
+      CLINIC_INDEX_DB_PATH: /tmp/clinic_slot_index.db
+      CLINIC_INDEX_CONFIG: /app/configs/clinic_shard_cfg.json
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3

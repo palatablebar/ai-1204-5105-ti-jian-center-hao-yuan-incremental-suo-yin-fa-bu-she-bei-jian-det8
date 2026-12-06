@@ -1,0 +1,11 @@
+{
+  "outage_ticket_id": "MAINT-20260615-MRI-N02",
+  "campus_id": "NORTH",
+  "device_id": "MRI-N02",
+  "service_date": "2026-06-15",
+  "window_start_min": 540,
+  "window_end_min": 660,
+  "reason_code": "CRYOGEN_PRESSURE_FAULT",
+  "operator_id": "eng-radiology-07",
+  "mode": "REVOKE_SURGICAL"
+}

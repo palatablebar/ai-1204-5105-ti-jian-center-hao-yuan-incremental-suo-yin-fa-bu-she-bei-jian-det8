@@ -1,0 +1,32 @@
+{
+  "service_name": "clinic-slot-index",
+  "schema_version": "1.0",
+  "campuses": ["NORTH", "EAST", "SOUTH", "WEST"],
+  "modalities": ["CT", "MRI", "ULTRASOUND", "ENDOSCOPY", "MAMMOGRAPHY"],
+  "time_bands": {
+    "EARLY": [420, 540],
+    "MORNING": [540, 720],
+    "AFTERNOON": [720, 1020],
+    "EVENING": [1020, 1260]
+  },
+  "slot_duration_bounds_min": {
+    "min": 10,
+    "max": 180
+  },
+  "ranking_weights": {
+    "lexical": 0.42,
+    "urgency": 0.28,
+    "load_balance": 0.18,
+    "travel_affinity": 0.12
+  },
+  "bm25": {
+    "k1": 1.2,
+    "b": 0.75
+  },
+  "reaper": {
+    "retain_tombstone_generations": 1,
+    "default_cutoff_date": "2026-06-15",
+    "default_cutoff_minute": 540
+  },
+  "default_db_path": "/tmp/clinic_slot_index.db"
+}
